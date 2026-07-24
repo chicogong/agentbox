@@ -38,13 +38,16 @@ func (e *APFSEngine) Create(sourceDir, label string) (*Snapshot, error) {
 		label = "snapshot-" + snapID[:8]
 	}
 
-	return &Snapshot{
+	snap := &Snapshot{
 		ID:        snapID,
 		SourceDir: absSource,
 		SnapDir:   snapDir,
 		CreatedAt: time.Now(),
 		Label:     label,
-	}, nil
+	}
+
+	_ = SaveMetadata(snap)
+	return snap, nil
 }
 
 func (e *APFSEngine) Restore(snap *Snapshot, targetDir string) error {
@@ -60,6 +63,8 @@ func (e *APFSEngine) Restore(snap *Snapshot, targetDir string) error {
 		return fmt.Errorf("clonefile restore failed: %w", err)
 	}
 
+	// 恢复后清理恢复目录内的元数据文件避免干扰工作区
+	_ = os.Remove(filepath.Join(targetDir, "metadata.json"))
 	return nil
 }
 
@@ -84,17 +89,19 @@ func (e *APFSEngine) List(sourceDir string) ([]*Snapshot, error) {
 	for _, entry := range entries {
 		if entry.IsDir() {
 			snapPath := filepath.Join(targetParent, entry.Name())
-			info, err := entry.Info()
-			if err != nil {
-				continue
+			meta, err := LoadMetadata(snapPath)
+			if err == nil && meta != nil {
+				list = append(list, meta)
+			} else {
+				info, _ := entry.Info()
+				list = append(list, &Snapshot{
+					ID:        entry.Name(),
+					SourceDir: absSource,
+					SnapDir:   snapPath,
+					CreatedAt: info.ModTime(),
+					Label:     "snapshot-" + entry.Name()[:8],
+				})
 			}
-			list = append(list, &Snapshot{
-				ID:        entry.Name(),
-				SourceDir: absSource,
-				SnapDir:   snapPath,
-				CreatedAt: info.ModTime(),
-				Label:     "snapshot-" + entry.Name()[:8],
-			})
 		}
 	}
 
