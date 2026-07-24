@@ -3,6 +3,7 @@ module github.com/chicogong/agentbox
 go 1.23
 
 require (
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/mark3labs/mcp-go v0.18.0
 	github.com/spf13/cobra v1.8.1
 	golang.org/x/sys v0.20.0
