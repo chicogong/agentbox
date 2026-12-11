@@ -5,15 +5,17 @@ import (
 	"time"
 )
 
-// Debouncer 防抖处理器：将指定事件延迟并在窗口期内合并触发
+// Debouncer coalesces rapid event bursts into a single callback invocation
+// after the quiet window elapses.
 type Debouncer struct {
 	duration time.Duration
 	timer    *time.Timer
 	mu       sync.Mutex
+	stopped  bool
 	callback func()
 }
 
-// NewDebouncer 创建指定防抖时间窗口的防抖器
+// NewDebouncer creates a Debouncer with the given quiet duration and callback.
 func NewDebouncer(d time.Duration, callback func()) *Debouncer {
 	return &Debouncer{
 		duration: d,
@@ -21,16 +23,37 @@ func NewDebouncer(d time.Duration, callback func()) *Debouncer {
 	}
 }
 
-// Trigger 触发事件，若在时间窗口内重复触发则重置计时
+// Trigger schedules (or resets) the callback after the debounce window.
 func (d *Debouncer) Trigger() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if d.stopped {
+		return
+	}
 	if d.timer != nil {
 		d.timer.Stop()
 	}
 
 	d.timer = time.AfterFunc(d.duration, func() {
+		d.mu.Lock()
+		stopped := d.stopped
+		d.mu.Unlock()
+		if stopped || d.callback == nil {
+			return
+		}
 		d.callback()
 	})
+}
+
+// Stop cancels any pending invocation and prevents future triggers from firing.
+func (d *Debouncer) Stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.stopped = true
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
 }

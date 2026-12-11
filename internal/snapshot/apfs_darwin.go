@@ -3,6 +3,7 @@
 package snapshot
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,103 +12,140 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// APFSEngine 使用 macOS APFS clonefile(2) 实现零拷贝物理快照
-type APFSEngine struct{}
+// APFSEngine implements zero-copy Copy-on-Write (CoW) workspace snapshots
+// using the macOS APFS clonefile(2) syscall, with automatic fallback to
+// high-fidelity copying when source and snapshot storage span different volumes
+// or a non-APFS filesystem.
+type APFSEngine struct {
+	baseDir string
+}
 
-func (e *APFSEngine) Create(sourceDir, label string) (*Snapshot, error) {
-	absSource, err := filepath.Abs(sourceDir)
+// NewAPFSEngine creates an APFS snapshot engine storing snapshots under baseDir.
+func NewAPFSEngine(baseDir string) *APFSEngine {
+	if baseDir == "" {
+		baseDir = DefaultBaseDir()
+	}
+	return &APFSEngine{baseDir: baseDir}
+}
+
+// Create creates a zero-copy APFS snapshot of sourceDir.
+func (e *APFSEngine) Create(sourceDir string, label string) (*Snapshot, error) {
+	absSource, err := normalizeWorkspace(sourceDir)
 	if err != nil {
-		return nil, fmt.Errorf("abs path error: %w", err)
+		return nil, err
 	}
 
-	snapID := fmt.Sprintf("%d", time.Now().UnixNano())
-	baseName := filepath.Base(absSource)
-	snapDir := filepath.Join(GetBaseSnapshotDir(), baseName, snapID)
+	now := time.Now().UTC()
+	snapID := generateSnapID(now)
+	snapDir := filepath.Join(e.baseDir, workspaceBucket(absSource), snapID)
+	dataDir := filepath.Join(snapDir, dataDirName)
 
-	if err := os.MkdirAll(filepath.Dir(snapDir), 0755); err != nil {
-		return nil, fmt.Errorf("create snapshot dir: %w", err)
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return nil, fmt.Errorf("create snapshot directory: %w", err)
 	}
 
-	// clonefile(2): 毫秒级 APFS CoW，零初始磁盘开销
-	if err := unix.Clonefile(absSource, snapDir, 0); err != nil {
-		// 回退到递归硬链接降级引擎
-		return (&FallbackEngine{}).Create(sourceDir, label)
+	backend := "apfs"
+	if err := unix.Clonefile(absSource, dataDir, 0); err != nil {
+		if isClonefileUnsupported(err) {
+			backend = "fallback"
+			if copyErr := copyDir(absSource, dataDir); copyErr != nil {
+				_ = os.RemoveAll(snapDir)
+				return nil, fmt.Errorf("apfs clonefile unsupported (%v) and fallback copy failed: %w", err, copyErr)
+			}
+		} else {
+			_ = os.RemoveAll(snapDir)
+			return nil, fmt.Errorf("apfs clonefile failed: %w", err)
+		}
 	}
 
 	if label == "" {
-		label = "snapshot-" + snapID[:8]
+		label = fmt.Sprintf("auto-%s", now.Format("15:04:05"))
 	}
 
+	fileCount, totalBytes := measureDir(dataDir)
 	snap := &Snapshot{
-		ID:        snapID,
-		SourceDir: absSource,
-		SnapDir:   snapDir,
-		CreatedAt: time.Now(),
-		Label:     label,
+		ID:            snapID,
+		WorkspacePath: absSource,
+		SnapDir:       snapDir,
+		DataDir:       dataDir,
+		Label:         label,
+		Trigger:       inferTrigger(label),
+		Backend:       backend,
+		CreatedAt:     now,
+		FileCount:     fileCount,
+		TotalBytes:    totalBytes,
 	}
 
-	_ = SaveMetadata(snap)
+	if err := SaveMetadata(snap); err != nil {
+		_ = os.RemoveAll(snapDir)
+		return nil, fmt.Errorf("save snapshot metadata: %w", err)
+	}
 	return snap, nil
 }
 
+// Restore atomically restores targetDir from snap without risking data loss on failure.
 func (e *APFSEngine) Restore(snap *Snapshot, targetDir string) error {
-	if _, err := os.Stat(snap.SnapDir); err != nil {
-		return fmt.Errorf("snapshot directory missing: %w", err)
+	dataDir, absTarget, err := validateRestoreTarget(snap, targetDir)
+	if err != nil {
+		return err
 	}
 
-	if err := os.RemoveAll(targetDir); err != nil {
-		return fmt.Errorf("clear target directory: %w", err)
+	parent := filepath.Dir(absTarget)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return fmt.Errorf("ensure target parent directory: %w", err)
 	}
 
-	if err := unix.Clonefile(snap.SnapDir, targetDir, 0); err != nil {
-		return fmt.Errorf("clonefile restore failed: %w", err)
+	stagingDir := filepath.Join(parent, ".agentbox-restore-"+randomHex(6))
+	if err := unix.Clonefile(dataDir, stagingDir, 0); err != nil {
+		if isClonefileUnsupported(err) {
+			if copyErr := copyDir(dataDir, stagingDir); copyErr != nil {
+				_ = os.RemoveAll(stagingDir)
+				return fmt.Errorf("restore staging copy failed: %w", copyErr)
+			}
+		} else {
+			_ = os.RemoveAll(stagingDir)
+			return fmt.Errorf("restore apfs clonefile failed: %w", err)
+		}
 	}
 
-	// 恢复后清理恢复目录内的元数据文件避免干扰工作区
-	_ = os.Remove(filepath.Join(targetDir, "metadata.json"))
+	if err := atomicSwapDir(stagingDir, absTarget); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return err
+	}
 	return nil
 }
 
-func (e *APFSEngine) List(sourceDir string) ([]*Snapshot, error) {
-	absSource, err := filepath.Abs(sourceDir)
-	if err != nil {
-		return nil, err
-	}
-
-	baseName := filepath.Base(absSource)
-	targetParent := filepath.Join(GetBaseSnapshotDir(), baseName)
-
-	entries, err := os.ReadDir(targetParent)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []*Snapshot{}, nil
-		}
-		return nil, err
-	}
-
-	var list []*Snapshot
-	for _, entry := range entries {
-		if entry.IsDir() {
-			snapPath := filepath.Join(targetParent, entry.Name())
-			meta, err := LoadMetadata(snapPath)
-			if err == nil && meta != nil {
-				list = append(list, meta)
-			} else {
-				info, _ := entry.Info()
-				list = append(list, &Snapshot{
-					ID:        entry.Name(),
-					SourceDir: absSource,
-					SnapDir:   snapPath,
-					CreatedAt: info.ModTime(),
-					Label:     "snapshot-" + entry.Name()[:8],
-				})
-			}
-		}
-	}
-
-	return list, nil
+// Get resolves a snapshot by exact ID, unique ID prefix, or "latest".
+func (e *APFSEngine) Get(sourceDir string, idOrPrefix string) (*Snapshot, error) {
+	return resolveGet(e, sourceDir, idOrPrefix)
 }
 
+// List lists all snapshots for sourceDir sorted newest-first.
+func (e *APFSEngine) List(sourceDir string) ([]*Snapshot, error) {
+	return resolveList(e.baseDir, sourceDir)
+}
+
+// Delete removes a snapshot and its metadata from disk.
 func (e *APFSEngine) Delete(snap *Snapshot) error {
+	if snap == nil || snap.SnapDir == "" {
+		return fmt.Errorf("invalid snapshot")
+	}
 	return os.RemoveAll(snap.SnapDir)
+}
+
+// Prune deletes older snapshots for sourceDir, keeping only the newest keep snapshots.
+func (e *APFSEngine) Prune(sourceDir string, keep int) ([]*Snapshot, error) {
+	return resolvePrune(e, sourceDir, keep)
+}
+
+// Diff compares snap against workspaceDir.
+func (e *APFSEngine) Diff(snap *Snapshot, workspaceDir string) (*DiffResult, error) {
+	return DiffSnapshot(snap, workspaceDir)
+}
+
+func isClonefileUnsupported(err error) bool {
+	return errors.Is(err, unix.ENOTSUP) ||
+		errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.EXDEV) ||
+		errors.Is(err, unix.EINVAL)
 }
