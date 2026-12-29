@@ -1,5 +1,5 @@
 # Binary outputs
-agentbox
+/agentbox
 *.exe
 *.exe.manifest
 *.dll
